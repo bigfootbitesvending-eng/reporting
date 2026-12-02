@@ -391,6 +391,19 @@
   .action-note { font-size: 12px; color: var(--ink-soft); margin-top: 8px; }
   .action-note.error { color: var(--status-error); }
 
+  /* Review step: who gets it, then the email with the opening and closing written where they appear in it. */
+  .step-title { font-family: var(--font-display); font-weight: 700; font-size: 1.15rem; margin: 4px 0; }
+  .mail-lines { background: #fff; border: 1px solid var(--rule); border-radius: 6px; padding: 8px 14px; margin: 14px 0; }
+  .mail-line { display: flex; gap: 12px; padding: 4px 0; font-size: 14px; }
+  .mail-key { width: 64px; flex: none; color: var(--ink-soft); }
+  .mail-val { min-width: 0; overflow-wrap: anywhere; }
+  .mail-val.mail-none { color: var(--status-error); font-weight: 600; }
+  .mailbox { background: #fff; border: 1px solid var(--rule); border-radius: 6px; padding: 16px; margin-bottom: 20px; }
+  .wording { border: 2px dashed var(--ledger-green); border-radius: 6px; padding: 10px 12px; margin-bottom: 14px; background: #FAFCFB; }
+  .wording .text-block { margin-bottom: 0; }
+  .sections-frame { display: block; width: 100%; border: 0; margin: 0 0 14px; }
+  .banner-retry { margin-top: 10px; }
+
   
   .badge.not_started, .badge.draft { color: var(--ink); }
 </style>
@@ -450,6 +463,13 @@
   let skippedSections = new Set();
   let openingRating = null;
   let closingRating = null;
+  // A draft goes through two screens: 'facts', then 'review'. The wording lives here, not in the boxes,
+  // because the facts screen has no boxes and saveDraft still has to send it.
+  let reviewStep = 'facts';
+  let draftText = { opening: '', closing: '' };
+  let previewData = null;
+  let previewFailure = null;
+  let stepBusy = false;
 
   // ---- Month navigation ---------------------------------------------
 
@@ -620,6 +640,10 @@
       skippedSections = new Set(body.sections_skipped || []);
       openingRating = body.opening_rating;
       closingRating = body.closing_rating;
+      draftText = { opening: body.opening_text || '', closing: body.closing_text || '' };
+      reviewStep = 'facts';
+      previewData = null;
+      previewFailure = null;
       reviewStatusLine.textContent = '';
       renderReview(body);
     } catch (err) {
@@ -632,11 +656,11 @@
   function progressStepIndex(report) {
     if (report.status === 'error') return -1;
     if (report.status === 'sent') return 3;
-    return 1; // draft — ready, currently in review
+    return reviewStep === 'review' ? 1 : 0; // draft: on the facts screen or the review screen
   }
 
   function renderProgressSteps(report) {
-    const labels = ['Draft ready', 'Your review', 'Sent'];
+    const labels = ['Facts', 'Review', 'Sent'];
     const current = progressStepIndex(report);
     const wrap = document.createElement('div');
     wrap.className = 'progress-steps';
@@ -666,6 +690,7 @@
     const textarea = document.createElement('textarea');
     textarea.id = `${fieldKey}-textarea`;
     textarea.value = value || '';
+    textarea.addEventListener('input', () => { draftText[fieldKey] = textarea.value; });
     inner.appendChild(textarea);
 
     const thumbs = document.createElement('div');
@@ -1408,12 +1433,12 @@
 
     const payload = {
       report_id: currentReport.report_id,
-      opening_text: document.getElementById('opening-textarea').value,
-      closing_text: document.getElementById('closing-textarea').value,
+      opening_text: draftText.opening,
+      closing_text: draftText.closing,
       opening_rating: openingRating,
-      opening_notes: openingNotesEl ? (openingNotesEl.value || null) : null,
+      opening_notes: openingNotesEl ? (openingNotesEl.value || null) : (currentReport.opening_notes || null),
       closing_rating: closingRating,
-      closing_notes: closingNotesEl ? (closingNotesEl.value || null) : null,
+      closing_notes: closingNotesEl ? (closingNotesEl.value || null) : (currentReport.closing_notes || null),
       sections_skipped: Array.from(skippedSections),
       sections_data: currentReport.sections
     };
@@ -1559,8 +1584,287 @@
     }
   }
 
+  // ---- Facts, then Review, then Send ----------------------------------------
+  // Facts holds the sections. Review shows the email as it will go out: who gets it, the subject, and the
+  // sections, with the opening and closing written where they appear in it. The preview comes from n8n,
+  // built by the same code Approve sends with. Its sections are shown in a frame that can't run scripts,
+  // because they are built from saved report data.
+
+  function setBusy(busy) {
+    stepBusy = busy;
+    ['review-email-btn', 'save-draft-btn', 'regenerate-btn', 'approve-btn', 'back-to-facts-btn', 'retry-preview-btn'].forEach(id => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.disabled = busy || (id === 'approve-btn' && !(previewData && previewData.can_send === true));
+    });
+  }
+
+  async function loadPreview() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 60000);
+    try {
+      const res = await fetch(`${API_BASE}/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-API-Key': API_KEY },
+        body: JSON.stringify({ report_id: currentReport.report_id }),
+        signal: controller.signal
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body.error || body.message || `${res.status} ${res.statusText}`);
+      const complete = typeof body.subject === 'string' && Array.isArray(body.to) && Array.isArray(body.cc) &&
+        typeof body.sections_html === 'string' && typeof body.can_send === 'boolean';
+      if (!complete) throw new Error('The preview came back incomplete.');
+      return body;
+    } catch (err) {
+      if (err.name === 'AbortError') throw new Error('it took too long to answer.');
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function goToReview() {
+    if (stepBusy || !currentReport) return;
+    setBusy(true);
+    let ready = false;
+    try {
+      // The preview reads what is saved, so save first. saveDraft says why if it can't.
+      if (await saveDraft()) {
+        showToast('Building the preview…', 'working');
+        previewData = await loadPreview();
+        previewFailure = null;
+        ready = true;
+      }
+    } catch (err) {
+      showToast("Couldn't build the preview.", 'error', err.message);
+      console.error(err);
+    } finally {
+      setBusy(false);
+    }
+    if (!ready) return;
+    BBMessages.hide();
+    reviewStep = 'review';
+    renderReview(currentReport);
+    window.scrollTo({ top: 0 });
+    const title = reviewContent.querySelector('.step-title');
+    if (title) title.focus(); // the button that was pressed is gone, so focus goes to the new screen's heading
+  }
+
+  function backToFacts() {
+    if (stepBusy) return;
+    reviewStep = 'facts';
+    previewData = null;
+    previewFailure = null;
+    renderReview(currentReport);
+    window.scrollTo({ top: 0 });
+    const heading = reviewContent.querySelector('.review-header h2');
+    if (heading) { heading.tabIndex = -1; heading.focus(); }
+  }
+
+  async function refreshPreview() {
+    setBusy(true);
+    try {
+      previewData = await loadPreview();
+      previewFailure = null;
+    } catch (err) {
+      previewData = null;
+      previewFailure = err.message;
+      console.error(err);
+    }
+    fillPreview();
+    setBusy(false);
+  }
+
+  // Leaving a wording box saves it and rebuilds the preview, so the banner and Approve follow what is saved.
+  async function wordingLeft() {
+    if (stepBusy || !currentReport) return;
+    if (draftText.opening === (currentReport.opening_text || '') && draftText.closing === (currentReport.closing_text || '')) return;
+    setBusy(true);
+    const saved = await saveDraft();
+    setBusy(false);
+    if (saved) await refreshPreview();
+  }
+
+  function fillPreview() {
+    const p = previewData;
+    const banner = document.getElementById('review-banner');
+    banner.replaceChildren();
+    let message = null;
+    if (!p) message = `Couldn't build the preview: ${previewFailure || 'no answer'}. Approve stays off until it builds.`;
+    else if (!p.can_send) message = p.reason || "This report can't be sent yet.";
+    banner.hidden = !message;
+    if (message) {
+      banner.appendChild(document.createTextNode(message));
+      if (!p) {
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.id = 'retry-preview-btn';
+        retry.className = 'secondary banner-retry';
+        retry.textContent = 'Try again';
+        retry.addEventListener('click', refreshPreview);
+        banner.appendChild(document.createElement('br'));
+        banner.appendChild(retry);
+      }
+    }
+
+    const setLine = (id, text, none) => {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.classList.toggle('mail-none', !!none);
+    };
+    setLine('mail-to', p ? (p.to.length ? p.to.join(', ') : 'No one yet') : '—', p && p.to.length === 0);
+    setLine('mail-cc', p ? (p.cc.length ? p.cc.join(', ') : 'None') : '—', false);
+    setLine('mail-subject', p ? p.subject : '—', false);
+
+    const holder = document.getElementById('sections-holder');
+    holder.replaceChildren();
+    if (!p) return;
+    if (p.sections_html.trim() === '') {
+      const none = document.createElement('p');
+      none.className = 'section-empty';
+      none.textContent = 'No sections will be included.';
+      holder.appendChild(none);
+      return;
+    }
+    const frame = document.createElement('iframe');
+    frame.className = 'sections-frame';
+    frame.title = 'The email’s sections';
+    // allow-same-origin only so the height can be measured; with no allow-scripts nothing in it can run.
+    frame.setAttribute('sandbox', 'allow-same-origin');
+    frame.srcdoc = '<body style="margin:0;overflow-y:hidden"><div style="font-family:Arial,Helvetica,sans-serif;">' + p.sections_html + '</div>';
+    frame.addEventListener('load', () => {
+      // Grow to fit so the page scrolls, not the frame; a wide table still scrolls sideways inside it.
+      const doc = frame.contentDocument.documentElement;
+      frame.style.height = (doc.scrollHeight + (doc.scrollWidth > doc.clientWidth ? 17 : 2)) + 'px';
+    });
+    holder.appendChild(frame);
+  }
+
+  function wordingBox(block) {
+    const box = document.createElement('div');
+    box.className = 'wording';
+    box.appendChild(block);
+    block.querySelectorAll('textarea').forEach(t => t.addEventListener('blur', wordingLeft));
+    return box;
+  }
+
+  function renderFactsStep(report) {
+    (report.sections || []).forEach(section => {
+      reviewContent.appendChild(renderSectionCard(section));
+    });
+
+    const actionRow = document.createElement('div');
+    actionRow.className = 'action-row';
+
+    const nextBtn = document.createElement('button');
+    nextBtn.type = 'button';
+    nextBtn.id = 'review-email-btn';
+    nextBtn.className = 'primary';
+    nextBtn.textContent = 'Review email →';
+    nextBtn.addEventListener('click', goToReview);
+
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.id = 'save-draft-btn';
+    saveBtn.className = 'secondary';
+    saveBtn.textContent = 'Save draft';
+    saveBtn.addEventListener('click', saveDraft);
+
+    actionRow.appendChild(nextBtn);
+    actionRow.appendChild(saveBtn);
+    actionRow.appendChild(createRegenerateButton());
+    reviewContent.appendChild(actionRow);
+
+    const note = document.createElement('div');
+    note.className = 'action-note';
+    note.textContent = 'You write the opening and closing on the next screen, in the email.';
+    reviewContent.appendChild(note);
+  }
+
+  function renderReviewStep(report) {
+    const [y, m] = report.month.split('-');
+    backBtn.hidden = true; // this screen's own back link goes to the facts
+
+    const back = document.createElement('button');
+    back.type = 'button';
+    back.id = 'back-to-facts-btn';
+    back.className = 'back-btn';
+    back.textContent = '‹ Edit facts';
+    back.addEventListener('click', backToFacts);
+    reviewContent.appendChild(back);
+
+    const title = document.createElement('div');
+    title.className = 'step-title';
+    title.tabIndex = -1;
+    title.textContent = 'Review and send';
+    reviewContent.appendChild(title);
+
+    const sub = document.createElement('div');
+    sub.className = 'review-sub';
+    sub.appendChild(document.createTextNode(`${report.location}, ${MONTH_NAMES[parseInt(m, 10) - 1]} ${y}. Read it as the property will. Nothing has been sent. `));
+    const badge = document.createElement('span');
+    badge.className = 'badge draft';
+    badge.textContent = statusLabel('draft');
+    sub.appendChild(badge);
+    reviewContent.appendChild(sub);
+
+    const banner = document.createElement('div');
+    banner.id = 'review-banner';
+    banner.className = 'error-banner';
+    banner.hidden = true;
+    banner.style.marginTop = '14px';
+    reviewContent.appendChild(banner);
+
+    const lines = document.createElement('div');
+    lines.className = 'mail-lines';
+    [['To', 'mail-to'], ['CC', 'mail-cc'], ['Subject', 'mail-subject']].forEach(([key, id]) => {
+      const line = document.createElement('div');
+      line.className = 'mail-line';
+      const k = document.createElement('span');
+      k.className = 'mail-key';
+      k.textContent = key;
+      const v = document.createElement('span');
+      v.className = 'mail-val';
+      v.id = id;
+      line.appendChild(k);
+      line.appendChild(v);
+      lines.appendChild(line);
+    });
+    reviewContent.appendChild(lines);
+
+    const mailbox = document.createElement('div');
+    mailbox.className = 'mailbox';
+    mailbox.appendChild(wordingBox(renderTextBlock('Opening', 'opening', draftText.opening, openingRating)));
+    const holder = document.createElement('div');
+    holder.id = 'sections-holder';
+    mailbox.appendChild(holder);
+    mailbox.appendChild(wordingBox(renderTextBlock('Closing', 'closing', draftText.closing, closingRating)));
+    reviewContent.appendChild(mailbox);
+
+    const actionRow = document.createElement('div');
+    actionRow.className = 'action-row';
+    const approveBtn = document.createElement('button');
+    approveBtn.type = 'button';
+    approveBtn.id = 'approve-btn';
+    approveBtn.className = 'primary';
+    approveBtn.textContent = 'Approve and send';
+    approveBtn.addEventListener('click', approveReport);
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'secondary';
+    editBtn.textContent = '‹ Edit facts';
+    editBtn.addEventListener('click', backToFacts);
+    actionRow.appendChild(approveBtn);
+    actionRow.appendChild(editBtn);
+    reviewContent.appendChild(actionRow);
+
+    fillPreview();
+    setBusy(false);
+  }
+
   function renderReview(report) {
     reviewContent.innerHTML = '';
+    backBtn.hidden = false;
 
     const reviewHeader = document.createElement('div');
     reviewHeader.className = 'review-header';
@@ -1588,6 +1892,13 @@
       return;
     }
 
+    // A draft goes through Facts, then Review. A sent report keeps the one read-only page below.
+    if (report.status !== 'sent') {
+      if (reviewStep === 'review') renderReviewStep(report);
+      else renderFactsStep(report);
+      return;
+    }
+
     reviewContent.appendChild(renderTextBlock('Opening', 'opening', report.opening_text, openingRating));
 
     (report.sections || []).forEach(section => {
@@ -1596,38 +1907,13 @@
 
     reviewContent.appendChild(renderTextBlock('Closing', 'closing', report.closing_text, closingRating));
 
-    if (report.status === 'sent') {
-      const sentNote = document.createElement('div');
-      sentNote.className = 'action-note';
-      const sentTime = report.sent_at
-        ? new Date(report.sent_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
-        : '';
-      sentNote.textContent = `This report was sent${sentTime ? ' ' + sentTime : ''}.`;
-      reviewContent.appendChild(sentNote);
-      return;
-    }
-
-    const actionRow = document.createElement('div');
-    actionRow.className = 'action-row';
-
-    const saveBtn = document.createElement('button');
-    saveBtn.type = 'button';
-    saveBtn.id = 'save-draft-btn';
-    saveBtn.className = 'secondary';
-    saveBtn.textContent = 'Save draft';
-    saveBtn.addEventListener('click', saveDraft);
-
-    const approveBtn = document.createElement('button');
-    approveBtn.type = 'button';
-    approveBtn.id = 'approve-btn';
-    approveBtn.className = 'primary';
-    approveBtn.textContent = 'Approve and send';
-    approveBtn.addEventListener('click', approveReport);
-
-    actionRow.appendChild(saveBtn);
-    actionRow.appendChild(approveBtn);
-    actionRow.appendChild(createRegenerateButton());
-    reviewContent.appendChild(actionRow);
+    const sentNote = document.createElement('div');
+    sentNote.className = 'action-note';
+    const sentTime = report.sent_at
+      ? new Date(report.sent_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+      : '';
+    sentNote.textContent = `This report was sent${sentTime ? ' ' + sentTime : ''}.`;
+    reviewContent.appendChild(sentNote);
   }
 
   backBtn.addEventListener('click', () => {
